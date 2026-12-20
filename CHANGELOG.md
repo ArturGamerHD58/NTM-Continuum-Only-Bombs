@@ -9,7 +9,7 @@ Initial **NTM - Continuum (Only Bombs)** fork release, stripped down from upstre
 (base commit `b0aa8b5d`) to keep **only the 11 nuclear bombs, their assembly components, fluid cells, detonators,
 nuclear aftermath/radiation systems, and relevant integrations**, targeting **NeoForge only**.
 
-Requires Golem Core 1.0.9. Built and verified for both `26.1-neoforge` (~5.04 MB JAR) and `1.21.1-neoforge` (~5.02 MB JAR).
+Requires Golem Core 1.0.8+ (compatible with both released 1.0.8 and newer 1.0.9+ builds). Built and verified for both `26.1-neoforge` (~5.06 MB JAR) and `1.21.1-neoforge` (~5.04 MB JAR).
 
 ### Kept Content
 - **Classic Nuclear Bombs (6):** Fat Man (`nuke_man`), Little Boy (`nuke_boy`), The Gadget (`nuke_gadget`),
