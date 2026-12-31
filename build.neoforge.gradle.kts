@@ -14,7 +14,7 @@ val modId = prop("mod.id")
 
 group = prop("mod.group")
 version = "${prop("mod.version")}+$mcVersion"
-base.archivesName = "$modId-neoforge"
+base.archivesName = "$modId-only-bombs-neoforge"
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(javaVersion)

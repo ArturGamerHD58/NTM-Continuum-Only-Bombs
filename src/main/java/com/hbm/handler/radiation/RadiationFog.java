@@ -39,6 +39,7 @@ public final class RadiationFog {
     }
 
     static void roll(ServerLevel level) {
+        if (!RadiationSystemNT.hasActiveRadiation(level)) return;
         RandomSource rand = level.getRandom();
         RadiationSystemNT.forEachChunkMax(level, (cx, cz, max) -> {
             if (max <= RadiationConfig.fogRad) return;

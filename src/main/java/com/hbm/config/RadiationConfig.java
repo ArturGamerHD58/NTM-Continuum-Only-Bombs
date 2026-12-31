@@ -72,8 +72,8 @@ public final class RadiationConfig {
     public static double buffMobThreshold = 15D;
 
     // Chunk radiation engine (RadiationSystemNT)
-    /** How many ticks between each radiation system update. 1 = once per tick. */
-    public static int radTickRate = 1;
+    /** How many ticks between each radiation system update. 10 = twice per second (dT scales automatically). */
+    public static int radTickRate = 10;
     /** The half life of chunk radiation in seconds. */
     public static double radHalfLifeSeconds = 120D;
     /** The diffusivity of chunk radiation. */

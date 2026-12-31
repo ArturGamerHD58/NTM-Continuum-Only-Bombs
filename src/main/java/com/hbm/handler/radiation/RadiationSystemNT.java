@@ -16,6 +16,8 @@ import com.hbm.config.RadiationConfig;
 import com.hbm.interfaces.IRadResistantBlock;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinPool;
@@ -84,17 +86,34 @@ public final class RadiationSystemNT {
     static final long NOTHING_STORED = 0L;
 
     /**
-     * The diffusion pool; the server thread joins each sweep, so nothing races the density arrays. Not the common
-     * pool, where the join would wait behind a crater's ray batches and other mods' tasks.
+     * Minimum simulated chunk count before splitting work across {@link #radPool()}. Below this threshold,
+     * a plain sequential loop on the server thread is faster and allocates zero task/spliterator garbage.
+     */
+    private static final int PARALLEL_THRESHOLD = 256;
+
+    /**
+     * Lazy diffusion pool, created only if a level ever exceeds {@link #PARALLEL_THRESHOLD} active chunks,
+     * capped at 2 workers to avoid starving low-core CPUs.
      */
     private static final AtomicInteger RAD_THREADS = new AtomicInteger();
-    static final ForkJoinPool RAD_POOL = new ForkJoinPool(Math.max(1, Runtime.getRuntime().availableProcessors() - 1),
-            pool -> {
-                ForkJoinWorkerThread thread = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
-                thread.setName("HBM Radiation " + RAD_THREADS.incrementAndGet());
-                thread.setDaemon(true);
-                return thread;
-            }, null, false);
+    private static volatile @Nullable ForkJoinPool radPool;
+
+    private static ForkJoinPool radPool() {
+        ForkJoinPool pool = radPool;
+        if (pool != null) return pool;
+        synchronized (RadiationSystemNT.class) {
+            if (radPool == null) {
+                int threads = Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() - 1));
+                radPool = new ForkJoinPool(threads, p -> {
+                    ForkJoinWorkerThread thread = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(p);
+                    thread.setName("HBM Radiation " + RAD_THREADS.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                }, null, false);
+            }
+            return radPool;
+        }
+    }
 
     // Tuning (derived from RadiationConfig, mirroring the fork's updateConfigValues)
     static double dT() { return RadiationConfig.radTickRate / 20.0D; }
@@ -155,6 +174,13 @@ public final class RadiationSystemNT {
             return;
         }
         get(level).incrementDensity(pos, -amount, Double.MAX_VALUE);
+    }
+
+    /** Fast-path check for entity/fog handlers: true if this level has any active or freshly loaded radiation. */
+    public static boolean hasActiveRadiation(ServerLevel level) {
+        if (backend() != null) return true;
+        WorldRadiationData data = worldMap.get(level);
+        return data != null && data.hasAnyActiveWork();
     }
 
     /** Receives a live chunk and the highest pocket density among its sections. */
@@ -233,32 +259,50 @@ public final class RadiationSystemNT {
 
         // The fork's gate: (ticks + 17) % tickDelay == 0.
         if ((ticks + 17) % Math.max(1, RadiationConfig.radTickRate) != 0) return;
-        workEpoch++;
 
-        List<WorldRadiationData> worlds = new ArrayList<>();
+        boolean anyActive = false;
         for (ServerLevel level : server.getAllLevels()) {
             WorldRadiationData data = worldMap.get(level);
-            if (data != null) worlds.add(data);
+            if (data != null && data.hasAnyActiveWork()) {
+                anyActive = true;
+                break;
+            }
         }
-        if (worlds.isEmpty()) return;
+        if (!anyActive) return;
 
-        // 1) server thread: build sections (reads block state) for active + frontier.
-        for (WorldRadiationData data : worlds) data.prepare();
+        workEpoch++;
 
-        // 2) parallel phase (joined): the density-exchange sweeps and decay. Pure array math, no MC access.
-        for (WorldRadiationData data : worlds) {
+        for (ServerLevel level : server.getAllLevels()) {
+            WorldRadiationData data = worldMap.get(level);
+            if (data == null || !data.hasAnyActiveWork()) continue;
+            // 1) server thread: drain loaded sidecars and build sections for active chunks + neighbours.
+            data.prepare();
+            if (data.simList.isEmpty()) continue;
+            // 2) simulation phase: plain loops (parallelized only above PARALLEL_THRESHOLD).
             if (!data.runParallelSimulation(workEpoch)) {
-                // The failed step was rolled back. Leave the world live and retry on the next gate;
-                // reporting failure here is important because a joined worker failure is not success.
                 Constants.LOG.error("[HBM] radiation step {} failed; retrying", workEpoch);
             }
         }
     }
 
-    /** Submits a parallel task to {@link #RAD_POOL} and blocks the (server) thread until it completes. */
-    static void submitJoin(Runnable task) {
+    /** Runs {@code action} over {@code [0, count)}, sequentially for small counts or split across {@link #radPool()}. */
+    @FunctionalInterface
+    private interface RangeAction {
+        void run(int start, int end);
+    }
+
+    private static void runRange(int count, RangeAction action) {
+        if (count <= 0) return;
+        if (count <= PARALLEL_THRESHOLD) {
+            action.run(0, count);
+            return;
+        }
+        int mid = count >>> 1;
+        ForkJoinPool pool = radPool();
+        var right = pool.submit(() -> action.run(mid, count));
         try {
-            RAD_POOL.submit(task).get();
+            action.run(0, mid);
+            right.get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("radiation worker interrupted", e);
@@ -319,19 +363,28 @@ public final class RadiationSystemNT {
         return worldMap.computeIfAbsent(level, WorldRadiationData::new);
     }
 
+    private record PendingLoad(long key, byte[] payload) {}
+
     // Per-level state
     static final class WorldRadiationData {
 
         final ServerLevel level;
         final int minSectionY;
         final ChunkSidecar sidecar;
-        /** Live per-chunk data, loaded chunks only. */
+        /** Live per-chunk data: lazily populated only for chunks with radiation or pending sidecar removal. */
         final Long2ObjectMap<ChunkRad> chunks = new Long2ObjectOpenHashMap<>();
+        /** Packed chunk keys that currently hold radiation (> RAD_EPSILON). Empty = zero simulation cost. */
+        final LongOpenHashSet activeChunks = new LongOpenHashSet();
         /**
-         * Sidecar reads started when a chunk arrived and not yet taken. Deferring the take to first use
-         * gives the read a tick of other work to hide behind instead of stalling the chunk-load callback.
+         * In-flight sidecar reads keyed by packed chunk position. Completed null reads remove themselves
+         * automatically; non-null payloads are handed to {@link #completedPayloads} for the server thread.
          */
-        private final Long2ObjectMap<CompletableFuture<byte[]>> pendingReads = new Long2ObjectOpenHashMap<>();
+        private final Map<Long, CompletableFuture<byte[]>> pendingReads = new ConcurrentHashMap<>();
+        private final ConcurrentLinkedQueue<PendingLoad> completedPayloads = new ConcurrentLinkedQueue<>();
+
+        /** Reusable simulation buffers (server thread) to avoid per-tick ArrayList allocations. */
+        final ArrayList<ChunkRad> simList = new ArrayList<>();
+        private final LongOpenHashSet simSet = new LongOpenHashSet();
 
         /**
          * High-radiation pockets queued for world block decay ({@code {cx, sy, cz, pocketIndex}}).
@@ -373,32 +426,36 @@ public final class RadiationSystemNT {
             return key;
         }
 
+        boolean hasAnyActiveWork() {
+            return !activeChunks.isEmpty() || !completedPayloads.isEmpty();
+        }
+
         // Coordinate helpers
         private ChunkRad chunkAt(int cx, int cz, boolean create) {
             long key = ChunkPos.pack(cx, cz);
             ChunkRad cr = chunks.get(key);
+            if (!pendingReads.isEmpty()) {
+                CompletableFuture<byte[]> pending = pendingReads.remove(key);
+                if (pending != null) {
+                    byte[] payload = pending.join();
+                    if (payload != null) {
+                        if (cr == null) {
+                            cr = new ChunkRad(this, cx, cz);
+                            chunks.put(key, cr);
+                        }
+                        applyPayload(key, cr, payload);
+                    }
+                }
+            }
             if (cr == null && create) {
                 cr = new ChunkRad(this, cx, cz);
                 chunks.put(key, cr);
             }
-            if (cr != null && !pendingReads.isEmpty()) settle(key, cr);
             return cr;
         }
 
-        /**
-         * Takes the read started when this chunk arrived, if it has one outstanding.
-         *
-         * <p>This is the only place that waits for the disk, and it is reached only when something asks
-         * this chunk about its radiation. That is the moment the answer is actually needed. An
-         * outstanding read is therefore also a proof: every route to a chunk's radiation comes through
-         * {@link #chunkAt}, so a chunk whose read is still outstanding is a chunk nothing has touched
-         * since it arrived, and what the sidecar holds for it is still what it should hold.
-         */
-        private void settle(long key, ChunkRad cr) {
-            CompletableFuture<byte[]> pending = pendingReads.remove(key);
-            if (pending == null) return;
-            byte[] payload = pending.join();
-            if (payload == null) return;
+        private void applyPayload(long key, ChunkRad cr, byte[] payload) {
+            if (cr.storedFingerprint != NOTHING_STORED) return;
             double[][] densities = RadiationPayload.decode(payload);
             if (densities == null) {
                 Constants.LOG.warn("[HBM] discarding unreadable stored radiation for chunk [{}, {}]",
@@ -407,6 +464,22 @@ public final class RadiationSystemNT {
             }
             cr.applyPending(densities);
             cr.storedFingerprint = RadiationPayload.fingerprint(payload);
+            if (cr.hasRadiation()) activeChunks.add(key);
+        }
+
+        private void drainCompletedPayloads() {
+            PendingLoad load;
+            while ((load = completedPayloads.poll()) != null) {
+                int cx = ChunkPos.getX(load.key());
+                int cz = ChunkPos.getZ(load.key());
+                if (level.getChunkSource().getChunkNow(cx, cz) == null) continue;
+                ChunkRad cr = chunks.get(load.key());
+                if (cr == null) {
+                    cr = new ChunkRad(this, cx, cz);
+                    chunks.put(load.key(), cr);
+                }
+                applyPayload(load.key(), cr, load.payload());
+            }
         }
 
         /**
@@ -432,12 +505,18 @@ public final class RadiationSystemNT {
 
         void setDensity(BlockPos pos, double amount) {
             ChunkRad cr = loadedChunk(pos);
-            if (cr != null) cr.setDensity(pos, amount);
+            if (cr != null) {
+                cr.setDensity(pos, amount);
+                if (cr.hasRadiation()) activeChunks.add(ChunkPos.pack(cr.cx, cr.cz));
+            }
         }
 
         void incrementDensity(BlockPos pos, double amount, double max) {
             ChunkRad cr = loadedChunk(pos);
-            if (cr != null) cr.incrementDensity(pos, amount, max);
+            if (cr != null) {
+                cr.incrementDensity(pos, amount, max);
+                if (cr.hasRadiation()) activeChunks.add(ChunkPos.pack(cr.cx, cr.cz));
+            }
         }
 
         private ChunkRad loadedChunk(BlockPos pos) {
@@ -453,19 +532,29 @@ public final class RadiationSystemNT {
 
         void onChunkLoaded(ChunkPos pos) {
             int cx = Compat.chunkX(pos), cz = Compat.chunkZ(pos);
-            ChunkRad cr = chunkAt(cx, cz, true);
-            if (cr.hasRadiation()) return;
-            pendingReads.put(ChunkPos.pack(cx, cz), sidecar.read(pos));
+            long key = ChunkPos.pack(cx, cz);
+            ChunkRad existing = chunks.get(key);
+            if (existing != null && existing.hasRadiation()) return;
+            CompletableFuture<byte[]> fut = sidecar.read(pos);
+            pendingReads.put(key, fut);
+            fut.whenComplete((payload, error) -> {
+                if (payload != null) {
+                    completedPayloads.offer(new PendingLoad(key, payload));
+                }
+                pendingReads.remove(key, fut);
+            });
         }
 
         void onChunkUnloaded(ChunkPos pos) {
             long key = ChunkPos.pack(Compat.chunkX(pos), Compat.chunkZ(pos));
+            activeChunks.remove(key);
             ChunkRad cr = chunks.remove(key);
             if (pendingReads.remove(key) != null) return;
             if (cr != null) persist(pos, cr);
         }
 
         void flushForSave(boolean flush) {
+            drainCompletedPayloads();
             for (Long2ObjectMap.Entry<ChunkRad> e : chunks.long2ObjectEntrySet()) {
                 if (pendingReads.containsKey(e.getLongKey())) continue;
                 ChunkRad cr = e.getValue();
@@ -485,7 +574,11 @@ public final class RadiationSystemNT {
                 if (cr.storedFingerprint != NOTHING_STORED) sidecar.write(new ChunkPos(cr.cx, cr.cz), null);
             }
             chunks.clear();
+            activeChunks.clear();
             pendingReads.clear();
+            completedPayloads.clear();
+            simList.clear();
+            simSet.clear();
             destructionQueue.clear();
             destructionQueueSize.set(0);
         }
@@ -499,30 +592,49 @@ public final class RadiationSystemNT {
             return chunk.getSection(idx);
         }
 
-        /** Snapshot of the live chunks taken on the server thread; the parallel sweep iterates this (never
-         * the live map, which stays fixed during the join since chunk load/unload runs on the server thread). */
-        private transient List<ChunkRad> snapshot = List.of();
-
-        // Server-thread pre-pass: build the sections the sweep will touch (reads block state)
+        // Server-thread pre-pass: build sections for active chunks and their immediate neighbours so
+        // diffusion can spread into adjacent chunks without ever touching clean chunks elsewhere.
         void prepare() {
-            snapshot = new ArrayList<>(chunks.values());
-            for (ChunkRad cr : snapshot) {
+            drainCompletedPayloads();
+            simList.clear();
+            simSet.clear();
+            if (activeChunks.isEmpty()) return;
+
+            LongIterator it = activeChunks.iterator();
+            while (it.hasNext()) {
+                long key = it.nextLong();
+                ChunkRad cr = chunks.get(key);
+                if (cr == null) {
+                    it.remove();
+                    continue;
+                }
+                boolean hasAny = false;
                 for (int i = 0; i < cr.sections.length; i++) {
                     SectionRad sr = cr.sections[i];
                     if (sr == null || sr.maxDensity <= RAD_EPSILON) continue;
-                    // build this section + its 6 neighbours (in loaded chunks) so the parallel sweep can
-                    // push radiation into them without any block-state access off-thread.
+                    hasAny = true;
                     ensureBuilt(cr, i);
                     ensureBuilt(cr, i + 1);
                     ensureBuilt(cr, i - 1);
-                    ensureBuilt(cr.cx + 1, cr.cz, i);
-                    ensureBuilt(cr.cx - 1, cr.cz, i);
-                    ensureBuilt(cr.cx, cr.cz + 1, i);
-                    ensureBuilt(cr.cx, cr.cz - 1, i);
+                    includeNeighbour(cr.cx + 1, cr.cz, i);
+                    includeNeighbour(cr.cx - 1, cr.cz, i);
+                    includeNeighbour(cr.cx, cr.cz + 1, i);
+                    includeNeighbour(cr.cx, cr.cz - 1, i);
+                }
+                if (hasAny) {
+                    if (simSet.add(key)) simList.add(cr);
+                } else {
+                    it.remove();
+                    if (cr.storedFingerprint == NOTHING_STORED) chunks.remove(key);
                 }
             }
-            // re-snapshot in case building created new frontier chunks
-            snapshot = new ArrayList<>(chunks.values());
+        }
+
+        private void includeNeighbour(int cx, int cz, int sectionIndex) {
+            ChunkRad nb = ensureBuilt(cx, cz, sectionIndex);
+            if (nb != null && simSet.add(ChunkPos.pack(cx, cz))) {
+                simList.add(nb);
+            }
         }
 
         private void ensureBuilt(ChunkRad cr, int sectionIndex) {
@@ -531,38 +643,31 @@ public final class RadiationSystemNT {
             if (sr == null || !sr.built || sr.dirty) ensureBuilt(cr.cx, cr.cz, sectionIndex);
         }
 
-        private void ensureBuilt(int cx, int cz, int sectionIndex) {
-            if (sectionIndex < 0 || sectionIndex >= level.getSectionsCount()) return;
+        private @Nullable ChunkRad ensureBuilt(int cx, int cz, int sectionIndex) {
+            if (sectionIndex < 0 || sectionIndex >= level.getSectionsCount()) return null;
             ChunkRad known = chunks.get(ChunkPos.pack(cx, cz));
             if (known != null) {
                 SectionRad built = known.sections[sectionIndex];
-                if (built != null && built.built && !built.dirty) return;
+                if (built != null && built.built && !built.dirty) return known;
             }
-            if (level.getChunkSource().getChunkNow(cx, cz) == null) return;
+            if (level.getChunkSource().getChunkNow(cx, cz) == null) return null;
             ChunkRad cr = chunkAt(cx, cz, true);
             SectionRad sr = cr.section(sectionIndex, true);
             if (sr != null) sr.ensureBuilt();
+            return cr;
         }
 
-        // Parallel phase: parity-bucketed exchange sweeps and decay, launched on RAD_POOL and joined
-        /**
-         * One simulation step, mirroring the fork's {@code runExactExchangeSweeps} exactly: the three axis
-         * sweeps run in one of <b>6 permutations</b> selected by {@code workEpoch % 6}, with the pass-order
-         * flips {@code fx = epoch&1}, {@code fz = epoch&2} (which parity bucket sweeps first per horizontal
-         * axis) and {@code yPar = epoch&4} (the Y sweep's starting parity). Then the decay pass
-         * ({@code postSweepDecayAndEffects}).
-         */
+        // Simulation phase: parity-bucketed exchange sweeps and decay over simList only.
         boolean runParallelSimulation(long epoch) {
-            List<ChunkRad> all = snapshot;
-            if (all.isEmpty()) return true;
+            ArrayList<ChunkRad> all = simList;
+            int n = all.size();
+            if (n == 0) return true;
 
-            // A worker can fail after earlier disjoint passes have already changed densities. Keep the
-            // whole simulation step transactional so the next gate retries the old state, not a partial
-            // step with a misleadingly successful result.
-            for (ChunkRad cr : all) {
+            for (int i = 0; i < n; i++) {
+                ChunkRad cr = all.get(i);
                 for (SectionRad sr : cr.sections) if (sr != null) sr.backUp(epoch);
             }
-            List<int[]> queuedBefore = new ArrayList<>(destructionQueue);
+            List<int[]> queuedBefore = destructionQueue.isEmpty() ? List.of() : new ArrayList<>(destructionQueue);
 
             try {
                 int s = (int) epoch;
@@ -582,10 +687,25 @@ public final class RadiationSystemNT {
 
                 // decay (per-chunk disjoint): postSweepDecayAndEffects.
                 double retention = retentionDt();
-                submitJoin(() -> all.parallelStream().forEach(cr -> cr.decay(retention)));
+                runRange(n, (start, end) -> {
+                    for (int i = start; i < end; i++) all.get(i).decay(retention);
+                });
+
+                // Refresh active-set: promote neighbours that received radiation and retire fully decayed chunks.
+                for (int i = 0; i < n; i++) {
+                    ChunkRad cr = all.get(i);
+                    long key = ChunkPos.pack(cr.cx, cr.cz);
+                    if (cr.hasRadiation()) {
+                        activeChunks.add(key);
+                    } else {
+                        activeChunks.remove(key);
+                        if (cr.storedFingerprint == NOTHING_STORED) chunks.remove(key);
+                    }
+                }
                 return true;
             } catch (RuntimeException | Error failure) {
-                for (ChunkRad cr : all) {
+                for (int i = 0; i < n; i++) {
+                    ChunkRad cr = all.get(i);
                     for (SectionRad sr : cr.sections) if (sr != null) sr.restore(epoch);
                 }
                 destructionQueue.clear();
@@ -596,33 +716,32 @@ public final class RadiationSystemNT {
             }
         }
 
-        /**
-         * One horizontal axis, two parity passes ({@code flip} reverses which parity goes first, the fork's
-         * {@code fx}/{@code fz}). In a pass, only chunks whose {@code cx}/{@code cz} has the given parity
-         * exchange with their +axis neighbour, so every chunk is written by at most one pair. The pairs are
-         * disjoint and run in parallel with no locking (the fork's parity-bucketing).
-         */
-        private void sweepAxis(List<ChunkRad> all, Axis axis, boolean flip) {
+        private void sweepAxis(ArrayList<ChunkRad> all, Axis axis, boolean flip) {
+            int n = all.size();
             for (int pass = 0; pass < 2; pass++) {
                 final int p = (flip ? 1 - pass : pass);
-                submitJoin(() -> all.parallelStream().forEach(a -> {
-                    int coord = (axis == Axis.X) ? a.cx : a.cz;
-                    if ((coord & 1) != p) return;
-                    ChunkRad b = (axis == Axis.X)
-                            ? chunks.get(ChunkPos.pack(a.cx + 1, a.cz))
-                            : chunks.get(ChunkPos.pack(a.cx, a.cz + 1));
-                    if (b == null) return;
-                    for (int i = 0; i < a.sections.length; i++) {
-                        exchangeFace(a.sections[i], b.sections[i], axis);
+                runRange(n, (start, end) -> {
+                    for (int idx = start; idx < end; idx++) {
+                        ChunkRad a = all.get(idx);
+                        int coord = (axis == Axis.X) ? a.cx : a.cz;
+                        if ((coord & 1) != p) continue;
+                        ChunkRad b = (axis == Axis.X)
+                                ? chunks.get(ChunkPos.pack(a.cx + 1, a.cz))
+                                : chunks.get(ChunkPos.pack(a.cx, a.cz + 1));
+                        if (b == null) continue;
+                        for (int i = 0; i < a.sections.length; i++) {
+                            exchangeFace(a.sections[i], b.sections[i], axis);
+                        }
                     }
-                }));
+                });
             }
         }
 
-        /** Y sweep: internal to each chunk, so whole chunks are disjoint and run in parallel.
-         * {@code startParity} is the fork's {@code yPar} (which section-index parity exchanges first). */
-        private void sweepY(List<ChunkRad> all, int startParity) {
-            submitJoin(() -> all.parallelStream().forEach(cr -> cr.exchangeY(startParity)));
+        private void sweepY(ArrayList<ChunkRad> all, int startParity) {
+            int n = all.size();
+            runRange(n, (start, end) -> {
+                for (int i = start; i < end; i++) all.get(i).exchangeY(startParity);
+            });
         }
     }
 

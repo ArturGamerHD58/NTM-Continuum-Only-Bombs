@@ -9,6 +9,7 @@ import com.hbm.api.data.RadiationDataMaps.Transformation;
 import com.hbm.api.environment.Environment;
 import com.hbm.config.WorldConfig;
 import com.hbm.handler.radiation.ChunkRadiationManager;
+import com.hbm.handler.radiation.RadiationSystemNT;
 import com.hbm.particle.helper.FlameCreator;
 import com.hbm.particle.helper.HbmEffectNT;
 import com.hbm.particle.helper.LivingEffects;
@@ -103,9 +104,14 @@ public class EntityEffectHandler {
 
         if (!entity.level().isClientSide()) {
 
+            boolean doseTick = (entity.tickCount + entity.getId()) % 20 == 0;
+
             if (entity.tickCount % 20 == 0) {
-                HbmLivingProps.setRadBuf(entity, HbmLivingProps.getRadEnv(entity));
-                HbmLivingProps.setRadEnv(entity, 0);
+                double env = HbmLivingProps.getRadEnv(entity);
+                if (env != 0D || HbmLivingProps.getRadBuf(entity) != 0D) {
+                    HbmLivingProps.setRadBuf(entity, env);
+                    HbmLivingProps.setRadEnv(entity, 0);
+                }
             }
 
             // 1.7 X528_enable528NetherBurn (forced off without 528 mode): players burn in the nether, 1.7 setFire(5)
@@ -114,20 +120,16 @@ public class EntityEffectHandler {
                 Effects.ignite(entity, 5);
             }
 
-            craterBiomeRadiation(entity);
+            if (doseTick) craterBiomeRadiation(entity);
 
             Environment.livingTick(entity);
 
             HazardSystem.tickEntity(entity);
 
-            if (!skipDose) handleContamination(entity);
-            handleAnthrax(entity);
             if (!skipDose) {
-                handleRadiation(entity);
-                handleDigamma(entity);
-                handleLungDisease(entity);
+                handleContamination(entity);
+                handleRadiation(entity, doseTick);
             }
-            handleOil(entity);
             handleFire(entity);
 
             if (entity instanceof ServerPlayer player && entity.tickCount % SYNC_INTERVAL == 0) {
@@ -146,6 +148,10 @@ public class EntityEffectHandler {
         if (!entity.isAlive()) return; // 1.7 handleTemperature: isEntityAlive
 
         EntityHbmProps props = HbmLivingProps.getData(entity);
+        if (props.getFire() <= 0 && props.getPhosphorus() <= 0
+                && props.getBalefire() <= 0 && props.getBlackFire() <= 0) {
+            return;
+        }
         if (entity.fireImmune()) {
             props.setFire(0);
             props.setPhosphorus(0);
@@ -223,7 +229,9 @@ public class EntityEffectHandler {
     }
 
     private static void handleContamination(LivingEntity entity) {
-        Iterator<ContaminationEffect> iterator = HbmLivingProps.getCont(entity).iterator();
+        var cont = HbmLivingProps.getCont(entity);
+        if (cont.isEmpty()) return;
+        Iterator<ContaminationEffect> iterator = cont.iterator();
         while (iterator.hasNext()) {
             ContaminationEffect con = iterator.next();
             ContaminationUtil.contaminate(entity, HazardType.RADIATION,
@@ -237,14 +245,13 @@ public class EntityEffectHandler {
     /**
      * 1.7 {@code onUpdate}: an entity standing in a crater biome takes the biome's ambient radiation (outer 0.5,
      * crater 5, inner 25 RAD/s; times 5 when wet) as {@code CREATIVE} contamination, so immune and creative
-     * entities are skipped by {@code contaminate} itself. A direct dose, not a chunk-radiation source, as in 1.7.
-     * 1.7 read the 2D biome at the feet; the port reads the biome at the entity's block.
+     * entities are skipped by {@code contaminate} itself. Throttled to once per 20 ticks (full 1-second dose).
      */
     private static void craterBiomeRadiation(LivingEntity entity) {
         float radiation = craterBiomeRad(entity.level().getBiome(entity.blockPosition()), entity.isInWaterOrRain()); // 1.7 isWet
 
         if (radiation > 0) {
-            ContaminationUtil.contaminate(entity, HazardType.RADIATION, ContaminationType.CREATIVE, radiation / 20F);
+            ContaminationUtil.contaminate(entity, HazardType.RADIATION, ContaminationType.CREATIVE, radiation);
         }
     }
 
@@ -288,12 +295,16 @@ public class EntityEffectHandler {
 
     /** RAD/s at {@code pos}: chunk field raised to the nether, dimension and environment floors. */
     public static double fieldDose(Level level, BlockPos pos, @Nullable LivingEntity entity) {
-        double offset = ChunkRadiationManager.proxy.getRadiation(level, pos);
+        double offset = (!(level instanceof ServerLevel sl) || RadiationSystemNT.hasActiveRadiation(sl))
+                ? ChunkRadiationManager.proxy.getRadiation(level, pos) : 0D;
         // 1.7 handleRadiationFX: the nether's ambient floor (hellRad, 0.1 RAD/s) under the chunk value
         if (level.dimension() == Level.NETHER && RadiationConfig.hellRad > 0 && offset < RadiationConfig.hellRad)
             offset = RadiationConfig.hellRad;
-        Double dimension = RadiationDataMaps.DIMENSION_RADIATION.byId().get(Ids.keyId(level.dimension()).toString());
-        if (dimension != null && offset < dimension) offset = dimension;
+        var dimMap = RadiationDataMaps.DIMENSION_RADIATION.byId();
+        if (!dimMap.isEmpty()) {
+            Double dimension = dimMap.get(Ids.keyId(level.dimension()).toString());
+            if (dimension != null && offset < dimension) offset = dimension;
+        }
         // hbm-space: unshielded sunlight on its planets and in orbit raises the floor further
         // (com.hbm.api.environment.Environment.AMBIENT_RADIATION; none on plain HBM)
         if (entity != null) {
@@ -303,22 +314,25 @@ public class EntityEffectHandler {
         return Math.max(0D, offset);
     }
 
-    private static void handleRadiation(LivingEntity entity) {
-
-        if (ContaminationUtil.isRadImmune(entity))
-            return;
-
-        Level level = entity.level();
-        BlockPos pos = entity.blockPosition();
-        double radD = fieldDose(level, pos, entity);
-        if (radD > 0D) {
-            ContaminationUtil.contaminate(entity, HazardType.RADIATION, ContaminationType.CREATIVE, radD / 20D);
+    private static void handleRadiation(LivingEntity entity, boolean doseTick) {
+        if (doseTick && !ContaminationUtil.isRadImmune(entity)) {
+            double radD = fieldDose(entity.level(), entity.blockPosition(), entity);
+            if (radD > 0D) {
+                ContaminationUtil.contaminate(entity, HazardType.RADIATION, ContaminationType.CREATIVE, radD);
+            }
         }
 
         // Fallout rain radiation is deferred with the fallout system.
 
         if (entity instanceof Player player && (player.isCreative() || player.isSpectator()))
             return;
+
+        double rad = HbmLivingProps.getRadiation(entity);
+        if (rad <= 200D) return;
+        if (ContaminationUtil.isRadImmune(entity)) return;
+
+        Level level = entity.level();
+        BlockPos pos = entity.blockPosition();
 
         // 1.7 handleRadiationFX: above 600 RAD a 20-tick blood-vomit burst every 600 ticks, else above 200 a normal
         // one every 1200 (1.7 nests the 600 window inside "> 600", so a >600 entity never takes the 1200 branch);
@@ -328,7 +342,7 @@ public class EntityEffectHandler {
         int r1200 = rand.nextInt(1200);
         long time = level.getGameTime();
 
-        if (HbmLivingProps.getRadiation(entity) > 600) {
+        if (rad > 600D) {
             if ((time + r600) % 600 < 20 && canVomit(entity)) {
                 LivingEffects.vomit(entity, "blood", 25);
                 if ((time + r600) % 600 == 1 && level instanceof ServerLevel) {
@@ -336,7 +350,7 @@ public class EntityEffectHandler {
                     Effects.add(entity, MobEffects.HUNGER, 60, 19);
                 }
             }
-        } else if (HbmLivingProps.getRadiation(entity) > 200 && (time + r1200) % 1200 < 20 && canVomit(entity)) {
+        } else if ((time + r1200) % 1200 < 20 && canVomit(entity)) {
             LivingEffects.vomit(entity, "normal", 15);
             if ((time + r1200) % 1200 == 1 && level instanceof ServerLevel) {
                 level.playSound(null, pos, ModSounds.VOMIT.get(), SoundSource.NEUTRAL, 1.0F, 1.0F);
@@ -344,7 +358,7 @@ public class EntityEffectHandler {
             }
         }
 
-        if (HbmLivingProps.getRadiation(entity) > 900 && (time + rand.nextInt(10)) % 10 == 0) {
+        if (rad > 900D && (time + rand.nextInt(10)) % 10 == 0) {
             LivingEffects.sweat(entity, 1,
                     Blocks.REDSTONE_BLOCK, 25D);
         }
